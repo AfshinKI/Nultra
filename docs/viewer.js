@@ -39,6 +39,12 @@
   const framesPerSheet = 4;
   const tileWidth = 1056;
   const tileHeight = 864;
+  // Across poses 132–232 the complete board stays between x=291 and x=765.
+  // Discard only transparent margins. The overlay still uses full-frame coordinates.
+  const cropX = tileWidth / 4;
+  const cropWidth = tileWidth - 2 * cropX;
+  canvas.style.left = "25%";
+  canvas.style.width = "50%";
   const sheetOf = frame => Math.floor(frame / framesPerSheet);
   // The room renderer reaches the same projected board pose as the first inspection tile.
   const beats = [
@@ -58,7 +64,7 @@
   const frameAt = progress => Math.round(interpolate(beats, progress, 0) * 1e7) / 1e7;
   const positionAt = frame => interpolate(beats, frame, 1);
   const sheets = new Map();
-  const pending = new Set();
+  const pending = new Map();
   const retries = new Map();
   const labels = document.getElementById("sequence-labels");
   const labelGroups = Array.from(labels?.querySelectorAll("[data-label-group]") || [], element => ({
@@ -72,6 +78,8 @@
   const copies = sequence.querySelectorAll("[data-chapter-copy]");
   const lampButton = sequence.querySelector("[data-room-lamp]");
   const roomIntro = room.querySelector(".room-intro");
+  const chargeCurve = room.querySelector(".charge-curve");
+  const model = hardware.querySelector(".model-wrap");
   const lampText = lampButton?.querySelector("[data-room-action-text]");
   const mast = document.querySelector(".mast");
   const descriptions = [
@@ -89,7 +97,6 @@
   };
 
   let target = 0, position = 0, drawnFrame = firstFrame;
-  let pendingSeek = false;
   let chapter = -1, lastPercent = -1, lastRoomProgress = -1;
   let lampOverride, lampAt = 0, lastLampState, lastOverride;
   let anchors, anchorsPending = false, anchorRetry = 0, anchorFailures = 0;
@@ -97,7 +104,7 @@
   let wantedSheets = [];
   let start = 0, span = 0, bottom = 0, inView = true;
   let measureNeeded = true, scrollChanged = true, resetPosition = true;
-  let raf = 0, previousTime = 0, direction = 1, backingWidth = canvas.width;
+  let raf = 0, previousTime = 0, direction = 1, backingWidth = cropWidth;
   const historyReturn = performance.getEntriesByType?.("navigation")[0]?.type === "back_forward";
   let introState = motion.matches || location.hash || historyReturn ? "done" : "waiting";
   let introElapsed = 0, introTime = 0, introOrigin = 0;
@@ -159,16 +166,20 @@
 
   function measureLabels() {
     for (const {parts} of labelGroups) {
-      for (const label of parts) label.bounds = label.text.getBBox();
+      for (const label of parts) {
+        label.bounds = label.text.getBBox();
+        label.point = null;
+      }
     }
     renderLabels(drawnFrame);
   }
 
   function renderLabels(frame) {
-    if (!labels) return;
+    if (!labels || introState === "tour-rewind") return;
     const lo = Math.floor(frame), hi = Math.ceil(frame), fraction = frame - lo;
     const current = anchors?.[lo], next = anchors?.[hi];
-    labels.style.opacity = current ? "1" : "0";
+    const visible = current ? "1" : "0";
+    if (labels.style.opacity !== visible) labels.style.opacity = visible;
     if (!current) return;
     const area = labels.viewBox.baseVal;
     function point(key) {
@@ -180,17 +191,24 @@
     }
     for (const {element, parts} of labelGroups) {
       const opacity = labelOpacity[element.dataset.labelGroup]?.(frame) ?? 0;
-      element.style.opacity = String(opacity);
+      if (element.style.opacity !== String(opacity)) element.style.opacity = String(opacity);
       if (!opacity) continue;
-      for (const {part, key, line, dot, text, bounds} of parts) {
-        const target = point(key);
-        part.style.visibility = target ? "visible" : "hidden";
-        if (!target) continue;
-        line.setAttribute("d", leaderPath(bounds || text.getBBox(), target.x, target.y));
-        dot.setAttribute("cx", target.x);
-        dot.setAttribute("cy", target.y);
+      for (const label of parts) {
+        const {part, key, line, dot, text, bounds} = label;
+        const anchor = point(key);
+        const visibility = anchor ? "visible" : "hidden";
+        if (part.style.visibility !== visibility) part.style.visibility = visibility;
+        if (!anchor) continue;
+        // The slow pans can move a pin by hundredths of a source pixel.
+        // Coalesce those SVG layout updates and always land exactly on a stop.
+        const previous = label.point;
+        if (position !== target && previous &&
+            Math.abs(previous.x - anchor.x) < .25 && Math.abs(previous.y - anchor.y) < .25) continue;
+        label.point = anchor;
+        line.setAttribute("d", leaderPath(bounds || text.getBBox(), anchor.x, anchor.y));
+        dot.setAttribute("cx", anchor.x);
+        dot.setAttribute("cy", anchor.y);
       }
-
     }
   }
 
@@ -244,38 +262,64 @@
       if (required) wakeForNetwork(retry.time);
       return;
     }
-    pending.add(index);
     const image = new Image();
+    pending.set(index, image);
     image.decoding = "async";
-    image.src = "assets/product/motion/" + String(index).padStart(3, "0") + ".webp" + atlasVersion;
+    // The final one-tile sheet has an identical standalone render.
+    image.src = retry && index === sheetOf(lastFrame) ? "assets/product/frames/116.webp" :
+      "assets/product/motion/" + String(index).padStart(3, "0") + ".webp" + atlasVersion;
+    const timeout = window.setTimeout(() => image.removeAttribute("src"), 10000);
     image.decode().then(() => {
+      if (pending.get(index) !== image) return;
       sheets.set(index, image);
       retries.delete(index);
       trimSheets();
     }).catch(() => {
+      if (pending.get(index) !== image) return;
       const failures = (retry?.failures || 0) + 1;
-      retries.set(index, {failures, time: retryTime(failures)});
+      const fallback = index === sheetOf(lastFrame) && !retry;
+      retries.set(index, {failures, time: fallback ? 0 : retryTime(failures)});
     }).finally(() => {
+      window.clearTimeout(timeout);
+      if (pending.get(index) !== image) return;
       pending.delete(index);
       schedule();
     });
   }
 
   function buffer(frame) {
-    if (!inView || document.hidden || Math.max(position, target) < .70) return;
+    if (!inView || document.hidden) return;
     const limited = saveData || motion.matches;
+    if (Math.max(position, target) < .70 || (limited && frame === firstFrame)) {
+      sheets.clear();
+      return;
+    }
     const concurrency = limited ? 1 : 2;
     const low = sheetOf(Math.floor(frame)), high = sheetOf(Math.ceil(frame));
     const candidates = [low, high];
     const ahead = direction > 0 ? high : low;
-    if (!limited && (frame > firstFrame || target > hardwareStart)) {
+    const destination = sheetOf(Math.round(frameAt(target)));
+    if (!introOwnsTimeline() && position !== target && Math.abs(destination - ahead) > 2) {
+      // A fling can cross many atlases in one network round trip. Reserve a
+      // slot for the destination so intermediate decodes can never block it.
+      candidates.unshift(destination);
+    }
+    if (!limited) {
       candidates.push(ahead + direction, ahead + 2 * direction);
-    } else if (saveData && !motion.matches && !pendingSeek && position !== target) {
+    } else if (saveData && !motion.matches && position !== target) {
       // One in flight. Fetch an adjacent sheet only if the scroll target already requires it.
-      const destination = sheetOf(Math.round(frameAt(target)));
       if ((destination - ahead) * direction > 0) candidates.push(ahead + direction);
     }
     wantedSheets = [...new Set(candidates)].slice(0, limited ? 2 : 3);
+    if (position === target && pending.size >= concurrency && !sheets.has(low) && !pending.has(low)) {
+      // A direct seek takes precedence over stale lookahead on a slow connection.
+      for (const [index, image] of pending) {
+        if (wantedSheets.includes(index)) continue;
+        pending.delete(index);
+        image.removeAttribute("src");
+        break;
+      }
+    }
     for (const index of wantedSheets) {
       if (pending.size >= concurrency) break;
       requestSheet(index, frame > firstFrame && (index === low || index === high));
@@ -289,21 +333,35 @@
 
   function drawTile(image, frame) {
     const cell = image === poster ? 0 : frame % framesPerSheet;
-    context.drawImage(image, (cell % 2) * tileWidth, Math.floor(cell / 2) * tileHeight,
-      tileWidth, tileHeight, 0, 0, canvas.width, canvas.height);
+    context.drawImage(image, (cell % 2) * tileWidth + cropX, Math.floor(cell / 2) * tileHeight,
+      cropWidth, tileHeight, 0, 0, canvas.width, canvas.height);
   }
 
   function sizeCanvas() {
     if (canvas.width === backingWidth) return false;
     canvas.width = backingWidth;
-    canvas.height = Math.round(backingWidth * tileHeight / tileWidth);
+    canvas.height = Math.round(backingWidth * tileHeight / cropWidth);
     return true;
   }
 
+  function availableFrame(frame) {
+    if (tile(Math.floor(frame)) && tile(Math.ceil(frame))) return frame;
+    // Continue the camera clock through cache misses. Keep the labels tied to
+    // the closest decoded pose, including the one already on screen.
+    const nearPoster = position === target || frame < firstFrame + framesPerSheet;
+    let closest = nearPoster && frame - firstFrame < Math.abs(drawnFrame - frame) ? firstFrame : drawnFrame;
+    for (const index of sheets.keys()) {
+      const first = index * framesPerSheet;
+      const candidate = Math.max(first, Math.min(first + framesPerSheet - 1, Math.round(frame)));
+      if (position !== target && (candidate - frame) * direction > 1) continue;
+      if (Math.abs(candidate - frame) < Math.abs(closest - frame)) closest = candidate;
+    }
+    return closest;
+  }
+
   function paint(frame) {
+    if (frame > firstFrame) frame = availableFrame(frame);
     if (frame === firstFrame) {
-      pendingSeek = false;
-      sizeCanvas();
       if (drawnFrame !== firstFrame) {
         canvas.style.opacity = "0";
         poster.style.opacity = "1";
@@ -315,60 +373,70 @@
     const lo = Math.floor(frame), hi = Math.ceil(frame);
     const imageA = tile(lo), imageB = tile(hi);
     if (!imageA || !imageB) return;
-    pendingSeek = false;
     const fraction = hi === lo ? 0 : frame - lo;
-    const actual = lo + fraction;
-    if (!sizeCanvas() && Math.abs(actual - drawnFrame) < .002) return;
-    if (actual > firstFrame) {
-      context.clearRect(0, 0, canvas.width, canvas.height);
-      context.globalAlpha = 1 - fraction;
-      drawTile(imageA, lo);
-      if (fraction) {
-        // Add premultiplied RGBA so transparent edges retain their coverage during in-between frames.
-        context.globalCompositeOperation = "lighter";
-        context.globalAlpha = fraction;
-        drawTile(imageB, hi);
-        context.globalCompositeOperation = "source-over";
-      }
+    if (!sizeCanvas() && frame === drawnFrame) return;
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    context.globalAlpha = 1 - fraction;
+    drawTile(imageA, lo);
+    if (fraction) {
+      // Add premultiplied RGBA so transparent edges retain their coverage during in-between frames.
+      context.globalCompositeOperation = "lighter";
+      context.globalAlpha = fraction;
+      drawTile(imageB, hi);
+      context.globalCompositeOperation = "source-over";
       context.globalAlpha = 1;
     }
-    canvas.style.opacity = actual > firstFrame ? "1" : "0";
-    poster.style.opacity = actual > firstFrame ? "0" : "1";
-    drawnFrame = actual;
-    renderLabels(actual);
+    if (drawnFrame === firstFrame) {
+      canvas.style.opacity = "1";
+      poster.style.opacity = "0";
+    }
+    drawnFrame = frame;
+    renderLabels(frame);
+  }
+
+  // Scope animated properties to their consumers. Changing a property on the
+  // whole sequence invalidates both scenes, even while one is invisible.
+  function setProperty(element, name, value) {
+    if (element && element.style.getPropertyValue(name) !== String(value)) {
+      element.style.setProperty(name, String(value));
+    }
   }
 
   function renderRoom(progress) {
     const lit = lampOverride ?? progress >= .36 * .37;
     if (progress !== lastRoomProgress || lit !== lastLampState || lampOverride !== lastOverride) {
       window.NultraRoom?.setState(progress, lampOverride);
-      sequence.style.setProperty("--room-progress", String(progress/.37));
-      if (roomIntro) roomIntro.inert = progress >= .59*.37;
-      lastRoomProgress = progress;
-      lastLampState = lit;
-      lastOverride = lampOverride;
-      if (lampButton) {
+      setProperty(roomIntro, "--room-progress", Math.max(.46, Math.min(.59, progress / .37)));
+      const hidden = progress >= .59 * .37;
+      if (roomIntro && roomIntro.inert !== hidden) roomIntro.inert = hidden;
+      if (lampButton && (lit !== lastLampState || lastRoomProgress < 0)) {
         lampButton.hidden = !window.NultraRoom;
         lampButton.setAttribute("aria-pressed", String(lit));
         if (lampText) lampText.textContent = lit ? "Turn lamp off" : "Turn lamp on";
       }
+      lastRoomProgress = progress;
+      lastLampState = lit;
+      lastOverride = lampOverride;
     }
   }
 
-  function render(requestedFrame = frameAt(position)) {
+  function render() {
     const mix = smooth((position - handoffStart) / (hardwareStart - handoffStart));
-    sequence.style.setProperty("--room-opacity", String(1 - mix));
+    setProperty(room, "--room-opacity", 1 - mix);
     // The room sits above the matched hardware pose. An opaque base avoids a dark dip in the dissolve.
-    sequence.style.setProperty("--hardware-opacity", position >= handoffStart ? "1" : "0");
-    room.inert = mix >= .5;
-    hardware.inert = mix < .5;
+    setProperty(hardware, "--hardware-opacity", position >= handoffStart ? 1 : 0);
+    if (room.inert !== (mix >= .5)) room.inert = mix >= .5;
+    if (hardware.inert !== (mix < .5)) hardware.inert = mix < .5;
     renderRoom(Math.min(position,hardwareStart));
-    const frame = frameAt(position);
-    buffer(requestedFrame);
+    // The rapid turn moves component edges by many pixels per pose. Show
+    // one sharp exposure there, and blend the slower inspection pans.
+    const pose = frameAt(position);
+    const frame = motion.matches || (pose > 168 && pose < 200) ? Math.round(pose) : pose;
+    buffer(frame);
     paint(frame);
-    sequence.style.setProperty("--closing-scale", String(1 + .024 * closingMove(drawnFrame)));
+    setProperty(model, "--closing-scale", 1 + .024 * closingMove(drawnFrame));
     const batteryProgress = smooth((position - .348) / (.387 - .348));
-    sequence.style.setProperty("--battery-life-progress", String(batteryProgress));
+    setProperty(chargeCurve, "--battery-life-progress", batteryProgress);
     const active = position < .237 ? 0 : position < .512 ? 1 : position < .751 ? 2 : 3;
     if (chapter !== active) {
       chapter = active;
@@ -398,7 +466,7 @@
       const view = wallView?.[2] || tabs[active]?.textContent.trim() || "";
       slider.setAttribute("aria-valuetext", view + ", " + number + "%");
       if (percent) percent.value = number + "%";
-      sequence.style.setProperty("--sequence-progress", String(position));
+      slider.style.setProperty("--sequence-progress", String(number / 100));
     }
   }
 
@@ -408,8 +476,7 @@
     start = window.scrollY + rect.top - (parseFloat(style.top) || mast?.offsetHeight || 0);
     span = style.position === "sticky" ? Math.max(0, rect.height - pin.offsetHeight) : 0;
     bottom = window.scrollY + rect.bottom;
-    const displayWidth = canvas.getBoundingClientRect().width;
-    const width = Math.min(tileWidth, Math.round(displayWidth * Math.min(window.devicePixelRatio || 1, 1.5)));
+    const width = Math.min(cropWidth, Math.round(canvas.clientWidth * (window.devicePixelRatio || 1)));
     if (width > 0) backingWidth = width;
     measureLabels();
     measureNeeded = false;
@@ -417,23 +484,16 @@
 
   function updateTarget(value, instant) {
     const next = clamp(value);
-    if (pendingSeek && !instant && !motion.matches) {
-      // Ignore the subpixel rounding of our own scrollTo while a direct seek decodes.
-      if (Math.abs(next - position) < Math.max(.0001, 1 / Math.max(span, 1))) return;
-      pendingSeek = false;
-      position = drawnFrame > firstFrame ? positionAt(drawnFrame) : Math.min(position, hardwareStart);
-    }
+    // Ignore the subpixel rounding of our own scrollTo after a direct seek.
+    if (!instant && position === target && Math.abs(next - position) < .5 / Math.max(span, 1)) return;
     if (next !== position) direction = Math.sign(next - position);
     target = next;
     if (lampOverride !== undefined && Math.abs(target - lampAt) > .055) lampOverride = undefined;
-    if (instant || motion.matches) {
-      position = target;
-      pendingSeek = true;
-    }
+    if (instant || motion.matches) position = target;
   }
 
   function advance(dt, speedLimit) {
-    if (position === target) return frameAt(position);
+    if (position === target) return;
     const remaining = target - position;
     direction = Math.sign(remaining);
     const eased = Math.abs(remaining) * (1 - Math.exp(-dt / 60));
@@ -442,21 +502,13 @@
     const speed = speedLimit ?? (.00075 + .00070 * catchUp);
     const step = Math.min(eased, dt * speed, .012 + .022 * catchUp);
     let next = Math.abs(remaining) < .00012 ? target : position + direction * step;
-    let frame = frameAt(next);
     // Keep the visual step bounded even after a long task or an abruptly reversed fling.
     const maxFrames = Math.min(1.75 + 2.25 * catchUp, dt * (.09 + .13 * catchUp));
-    if (Math.abs(frame - drawnFrame) > maxFrames) {
-      frame = drawnFrame + direction * maxFrames;
-      next = positionAt(frame);
-    }
-    if (frame > firstFrame && (!tile(Math.floor(frame)) || !tile(Math.ceil(frame)))) {
-      // Finish the available edge pose, then let the missing sheet's decode wake the player.
-      const edge = direction > 0 ? Math.ceil(drawnFrame + .00001) : Math.floor(drawnFrame - .00001);
-      if ((frame - edge) * direction >= 0 && edge >= 0 && tile(edge)) position = positionAt(edge);
-      return frame;
+    const current = frameAt(position);
+    if (Math.abs(frameAt(next) - current) > maxFrames) {
+      next = positionAt(current + direction * maxFrames);
     }
     position = next;
-    return frame;
   }
 
   function introOwnsTimeline() {
@@ -464,8 +516,10 @@
   }
 
   function setIntroState(state) {
+    const restoreLabels = introState === "tour-rewind" && state !== "tour-rewind";
     introState = state;
     sequence.classList.toggle("is-rewinding", state === "tour-rewind" || state === "rewinding");
+    if (restoreLabels) renderLabels(drawnFrame);
   }
 
   function pauseHold() {
@@ -519,11 +573,10 @@
   }
 
   function advanceIntro(dt, end, speed) {
-    // Reuse the scroll player's decode buffer in both directions. A missing sheet's decode wakes the player.
-    const previous = position;
     target = end;
-    render(advance(dt, speed));
-    if (position !== previous) schedule();
+    advance(dt, speed);
+    render();
+    schedule();
     return position === end;
   }
 
@@ -598,13 +651,20 @@
       if (introState === "done" && span && !motion.matches) updateTarget(progressAtScroll((y - start) / span), resetPosition);
       resetPosition = false;
     }
-    if (!inView || playIntro(time)) return;
+    if (!inView) {
+      // Re-enter at the current scroll position, without replaying a fling
+      // that happened while the sequence was completely offscreen.
+      resetPosition = true;
+      previousTime = 0;
+      sheets.clear();
+      return;
+    }
+    if (playIntro(time)) return;
     const dt = previousTime ? Math.min(60, Math.max(1, time - previousTime)) : 16;
     previousTime = time;
-    const previous = position;
-    const requestedFrame = advance(dt);
-    render(requestedFrame);
-    if (position !== target && position !== previous) schedule();
+    advance(dt);
+    render();
+    if (position !== target) schedule();
     else previousTime = 0;
   }
 
@@ -674,7 +734,6 @@
   sequence.querySelector("[data-tour-replay]")?.addEventListener("click", () => {
     lampOverride = undefined;
     seek(0, true);
-    pendingSeek = false;
     introOrigin = window.scrollY;
     introElapsed = introTime = tourLeg = 0;
     setIntroState(motion.matches ? "stepping" : "opening");

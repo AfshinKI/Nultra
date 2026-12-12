@@ -97,7 +97,14 @@
     const observer = new IntersectionObserver(entries => {
       for (const {target, isIntersecting, intersectionRatio} of entries) {
         const scene = target === phone ? app : target;
-        const visible = isIntersecting && (scene !== app || intersectionRatio >= .25);
+        // Let the film buffer as it enters the viewport. Start the loops once
+        // enough is visible to see the motion, and pause on the way out.
+        const film = scene.querySelector("video");
+        if (film && isIntersecting && !reducedMotion.matches && !navigator.connection?.saveData && film.preload === "none") {
+          film.preload = "auto";
+        }
+        const visible = isIntersecting && intersectionRatio >= .25;
+        if (visible === inView.has(scene)) continue;
         if (visible) inView.add(scene);
         else inView.delete(scene);
         syncPlayback(scene);
