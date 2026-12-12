@@ -42,8 +42,13 @@ async function exercise(browser, reduced) {
   await ready(reduced ? "poster" : "webgl");
   await page.locator("[data-room-lamp]").click();
   await page.waitForFunction(() => window.NultraRoom.getState().lit === 1);
+  // Start fetching the extraction while reading about the battery. These
+  // sheets are beyond the current decoder queue and optional in reduced motion.
+  const extraction = reduced ? null : page.waitForRequest(/\/teardown\/027-1\.webp/);
   await seek(39);
   await page.waitForSelector(".wall-battery-pin:not([hidden])", {state: "attached"});
+  if (reduced) assert(!sheets.includes("027-1.webp"));
+  else await extraction;
   await seek(46);
   await page.waitForFunction(() => performance.getEntriesByType("resource")
     .some(entry => entry.name.includes("fasteners.webp")));

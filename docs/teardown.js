@@ -35,6 +35,8 @@
     let width=0,height=0,modelRect,drawn=null,drawnSpin=-1;
     const fasteners="fasteners.webp";
     const sheets=new Map(), pending=new Set(), retries=new Map();
+    const upcoming=new Map();
+    let warming=0,nextWarm=0;
     const reduced=window.matchMedia("(prefers-reduced-motion: reduce)");
     const conserve=()=>reduced.matches||navigator.connection?.saveData===true;
     window.addEventListener("online",()=>{retries.clear();metaRetry=0;redraw();});
@@ -68,11 +70,36 @@
         if(!wanted.includes(key)&&key!==hold?.pose.sheet)sheets.delete(key);
       }
     }
+    function imageFor(name,priority){
+      const im=new Image();
+      im.decoding="async";
+      im.fetchPriority=priority;
+      im.src=base+name+"?v=4";
+      return im;
+    }
+    // The battery callout gives us several seconds before the rapid extraction.
+    // Fetch the compressed images quietly. Only the small playback queue calls
+    // decode(), and it can take over a request that is still in flight.
+    function lookAhead(at){
+      if(warming>=2||document.hidden||conserve())return;
+      nextWarm=Math.max(nextWarm,at+1);
+      while(nextWarm<order.length&&nextWarm<=at+32&&warming<2){
+        const name=order[nextWarm++];
+        if(wanted.includes(name)||pending.has(name)||sheets.has(name)||retries.has(name))continue;
+        const im=imageFor(name,"low");
+        upcoming.set(name,im);
+        warming++;
+        im.onload=im.onerror=()=>{
+          warming--;
+          if(!im.naturalWidth&&upcoming.get(name)===im)upcoming.delete(name);
+        };
+      }
+    }
     function loadSheet(name){
       if(!name||sheets.has(name)||pending.has(name)||pending.size>=(conserve()?1:2)||Date.now()<(retries.get(name)||0))return;
       pending.add(name);
-      const im=new Image();im.decoding="async";
-      im.src=base+name+"?v=4";
+      const im=upcoming.get(name)||imageFor(name,"auto");
+      upcoming.delete(name);
       const timeout=setTimeout(()=>im.removeAttribute("src"),10000);
       im.decode().then(()=>{
         sheets.set(name,im);retries.delete(name);
@@ -87,8 +114,12 @@
       if(!meta)loadManifest();
       if(!meta)return null;
       const frames=meta.frames, first=frames[0], last=frames[frames.length-1];
+      const advancing=t>lastT;
       if(t!==lastT)direction=t<lastT?-1:1;
       lastT=t;
+      if(nextWarm&&(direction<0||t<.345||t>last.t)){
+        upcoming.clear();nextWarm=0;
+      }
       if(t<first.t-.1||t>last.t+.025){
         hold=null;wanted=[];
         const edge=t<first.t?first.sheet:last.sheet;
@@ -122,6 +153,7 @@
       wanted=queue;
       trim();
       wanted.forEach(loadSheet);
+      if(advancing&&t>=.345&&t<last.t)lookAhead(at);
       if(t<first.t){hold=null;return null;}
       if(!sheets.has(pose.sheet)){
         // Keep a nearby photograph registered to its wall. A long jump must
