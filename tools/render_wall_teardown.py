@@ -34,7 +34,12 @@ def timeline_sheets():
             t = times[i]
             # Plate rotation and body extraction need real intervening geometry:
             # blending two silhouettes doubles the carrier, cell and fasteners.
-            steps = 3 if .252 <= t < .345 else 4 if .468 <= t < .566 else 1
+            if .252 <= t < .345 or .566 <= t < .751:
+                steps = 3
+            elif .468 <= t < .566:
+                steps = 4
+            else:
+                steps = 1
             end = times[i+1] if i+1 < len(times) else t
             samples.extend(t + (end-t)*j/steps for j in range(steps))
         for tile in range(0, len(samples), 4):
@@ -300,6 +305,14 @@ class Studio:
             sweep = math.sin(4*math.pi/23)
             world = blend(np.array(pos), right*(a+sweep*travel)+up*b+look*c, inspect)
             scene[name] = product.light(center, world, scale, energy)
+        # A narrow warm card sweeps across the AA jacket and the machined edges
+        # as the parts separate. Fade it out at the inspection camera's match cut.
+        reveal = ramp(t, .566, .61)*(1-inspect) if not service else 0
+        if reveal:
+            card = -right*112 + up*34 + look*blend(32, 106, ramp(t, .576, .696))
+            scene['strip_warm'] = product.light(center, card, [12, 85], [4.6*reveal, 3.65*reveal, 2.78*reveal])
+            scene['sky'] = product.light(center, right*85 + up*52 - look*48, [44, 22],
+                                         [1.4*reveal, 1.75*reveal, 2.0*reveal])
         rgba = self.render(scene, visible, shifts, inspect, size, spp)
         shadow = None
         if service == 'wallbox':
@@ -365,7 +378,11 @@ class Studio:
             alpha = opacity
         pixels = (255*np.concatenate([rgb, alpha], axis=2).clip(0, 1)+.5).astype('uint8')
         image = Image.fromarray(pixels, 'RGBA')
+        # Preserve the fine silkscreen and edge reflections in the denoised
+        # studio close-ups. Keep the original finish at the two matching poses.
         cleaned = image.convert('RGB').filter(ImageFilter.MedianFilter(3))
+        if t > .566 and not service and mi.variant() == 'cuda_ad_rgb':
+            cleaned = Image.blend(cleaned, image.convert('RGB'), .74*ramp(t,.566,.592)*(1-ramp(t,.738,.751)))
         cleaned.putalpha(image.getchannel('A'))
         x0, y0, x1, y1 = cleaned.getchannel('A').point(lambda a:255 if a > 128 else 0).getbbox()
         points['bounds'] = [round(x0/w, 6), round(y0/h, 6), round(x1/w, 6), round(y1/h, 6)]
@@ -393,7 +410,7 @@ def main():
     ap.add_argument('--variant', choices=['cuda_ad_rgb', 'llvm_ad_rgb'], default='cuda_ad_rgb')
     ap.add_argument('--spp', type=int, default=112)
     ap.add_argument('--dest', type=Path, default=product.ASSETS)
-    ap.add_argument('--shots', nargs='+', choices=['service', 'sequence'], default=['service', 'sequence'])
+    ap.add_argument('--shots', nargs='+', choices=['service', 'sequence', 'studio'], default=['service', 'sequence'])
     ap.add_argument('--preview', type=float, nargs='+')
     ap.add_argument('--width', type=int, default=960)
     args = ap.parse_args()
@@ -417,10 +434,11 @@ def main():
             img, _ = studio.draw(.238, (720, 720), max(144, args.spp), part)
             img.save(out/f'service-{part}.webp', quality=92, method=5)
             print(f'Service {part}, elapsed {time.monotonic()-started:.1f}s', flush=True)
-    if 'sequence' not in args.shots:
+    if 'sequence' in args.shots:
+        (args.dest/'room').mkdir(parents=True,exist_ok=True)
+        studio.wall_texture(args.dest/'room'/'recess.webp', max(112, args.spp))
+    elif 'studio' not in args.shots:
         return
-    (args.dest/'room').mkdir(parents=True,exist_ok=True)
-    studio.wall_texture(args.dest/'room'/'recess.webp', max(112, args.spp))
     out = args.dest/'teardown'
     out.mkdir(parents=True, exist_ok=True)
     sheets = list(timeline_sheets())
@@ -428,9 +446,15 @@ def main():
     posters = {min(times, key=lambda n:abs(n-t)): name for t, name in
                [(.303, 'magnetic'), (.36, 'mounted'), (.684, 'exploded')]}
     frames = []
+    if 'sequence' not in args.shots:
+        previous = json.loads((out / 'poses.json').read_text())
+        if (previous['width'], previous['height']) != size:
+            ap.error('The existing wall frames must have the same size')
+        frames = [f for f in previous['frames'] if f['t'] < .566]
+        sheets = [(name, group) for name, group in sheets if group[0] >= .566]
     still = None
     for file, times in sheets:
-        atlas = Image.new('RGBA', (2*size[0], 2*size[1]))
+        tiles = []
         for tile, t in enumerate(times):
             if abs(t-.434) < 1e-6 and still:
                 img, points = still
@@ -441,7 +465,22 @@ def main():
             if t in posters:
                 img.save(out/f'{posters[t]}.webp', quality=91, method=5)
             frames.append({'t': round(t, 7), 'sheet': file, 'tile': tile, **points})
-            atlas.paste(img, ((tile%2)*size[0], (tile//2)*size[1]))
+            tiles.append(img)
+        # Keep CAD datums in the original camera coordinates. Only transfer
+        # the part of the film occupied by the product in these four poses.
+        x0, y0, x1, y1 = 0, 0, *size
+        if times[0] >= .566:
+            boxes = [im.getchannel('A').getbbox() for im in tiles]
+            left, top, right, bottom = zip(*boxes)
+            x0, y0 = [max(0, min(axis)//4*4-4) for axis in (left, top)]
+            x1, y1 = [min(limit, (max(axis)+3)//4*4+4)
+                      for limit, axis in zip(size, (right, bottom))]
+            for pose_data in frames[-len(tiles):]:
+                pose_data['crop'] = [x0, y0, x1-x0, y1-y0]
+        width, height = x1-x0, y1-y0
+        atlas = Image.new('RGBA', (2*width, math.ceil(len(tiles)/2)*height))
+        for i, im in enumerate(tiles):
+            atlas.paste(im.crop((x0,y0,x1,y1)), ((i%2)*width, (i//2)*height))
         atlas.save(out/file, quality=87, method=5)
         print(f'{file}: {len(frames)} poses, elapsed {time.monotonic()-started:.1f}s', flush=True)
     manifest = {'width': size[0], 'height': size[1], 'columns': 2, 'rows': 2, 'frames': frames}

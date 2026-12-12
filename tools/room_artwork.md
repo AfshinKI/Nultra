@@ -11,4 +11,8 @@ The opening scene uses four original ImageGen images. The lamp-off and lamp-on v
 
 The wall teardown and battery replacement use the Altium board, the enclosure meshes and the placed AA cell. In the Mitsuba environment, run `python tools/render_wall_teardown.py /path/to/Nultra.obj --battery /path/to/placed-cell.npz` for the teardown photographs and on-screen battery and magnet locations. Run `python tools/render_battery_service.py /path/to/Nultra.obj --battery /path/to/placed-cell.npz` to render the installed battery-change loop and its still frame. The film encoder requires FFmpeg with libx264. [AA mesh preparation](prepare_render_battery.py)
 
+To rebuild only the studio section of an existing teardown, add `--shots studio --spp 128` to the teardown command. Its 118 poses use a moving strip light and a cool fill. Each sheet stores the visible part of the film, with its crop recorded in the pose manifest. After tracing a full teardown at the default 960 × 720 size, run `node tools/pack_teardown.cjs` with Sharp installed. This packs the 80 screw poses into a single patch sheet and compresses the faceplate shadow masks. Keep the complete screw sheets for visitors who cannot load the patches.
+
+With Playwright installed and the local preview running, use `CHROME_PATH=/path/to/chrome node tools/test_tour.cjs http://127.0.0.1:8000/` to check the lamp, the screw sequence, scrolling past missing circuit board frames and reduced-motion navigation without WebGL.
+
 To refresh the lightweight room backgrounds and fallback views after changing the scene, run `node tools/capture_room_posters.mjs "/path/to/chrome"` from the repository root.

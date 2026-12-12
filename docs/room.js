@@ -33,7 +33,15 @@
   const openingTime = () => progress / .37;
   let progress=0, override=null, frame=0, draw=null, renderer="poster", hitAreas=[];
   let mountPoints=null,batteryPoint=null,displayedProgress=0;
-  const lit = () => override === null ? ramp(openingTime(),.28,.36) : Number(override);
+  const reduced=window.matchMedia("(prefers-reduced-motion: reduce)");
+  let lightFrom=0, lightStart=0, changingLight=false;
+  function lit(){
+    if(override===null)return ramp(openingTime(),.28,.36);
+    if(!changingLight)return Number(override);
+    const elapsed=clamp((performance.now()-lightStart)/(override?190:260));
+    changingLight=elapsed<1;
+    return mix(lightFrom,Number(override),1-(1-elapsed)**3);
+  }
   const appReveal = () => override === null ? ramp(openingTime(),.085,.20) : 1;
   const phoneCue = stage.querySelector(".phone-cue");
   function updatePhoneCue(icon, lamp) {
@@ -41,8 +49,9 @@
     const t = openingTime();
     const openingApp = t < .18;
     const contact = openingApp ? .085 : .28;
-    phoneCue.hidden = override !== null || t <= contact-.075 || t >= contact+.055;
-    if (phoneCue.hidden) return;
+    const hidden = override !== null || t <= contact-.075 || t >= contact+.055;
+    if (phoneCue.hidden !== hidden) phoneCue.hidden = hidden;
+    if (hidden) return;
     const [x,y] = openingApp ? icon : lamp;
     const approach = ramp(t,contact-.065,contact);
     const release = ramp(t,contact,contact+.055);
@@ -61,14 +70,28 @@
     else updatePhoneCue([.496,.585],[.486,.506]);
   }
   function schedule() {
-    if (!frame && draw) frame=requestAnimationFrame(() => {frame=0; draw();});
+    if (!frame && draw && !document.hidden) frame=requestAnimationFrame(() => {
+      frame=0;
+      // Expire the transition even if a room photo is still loading.
+      if(changingLight)lit();
+      draw();
+      if(changingLight)schedule();
+    });
   }
   function setState(position, manual) {
     const next=clamp(Number(position)||0);
     const light=typeof manual === "boolean" ? manual : null;
     const changed=next!==progress || light!==override;
+    if(light!==override){
+      lightFrom=lit();
+      lightStart=performance.now();
+      changingLight=light!==null&&!reduced.matches&&!!photographs;
+    }
     progress=next; override=light;
-    stage.dataset.fallback=lit()>=.5 ? "on" : "off";
+    if(!stage.dataset.renderer){
+      const fallback=lit()>=.5?"on":"off";
+      if(stage.dataset.fallback!==fallback)stage.dataset.fallback=fallback;
+    }
     if (!draw) posterPhoneCue(stage.clientWidth < stage.clientHeight);
     if (changed) schedule();
   }
@@ -97,16 +120,16 @@
     const weights = detailWeights(t);
     if(wallDetail){
       const opacity=Math.max(...Object.values(weights));
-      wallDetail.hidden=!opacity;
+      if(wallDetail.hidden!==!opacity)wallDetail.hidden=!opacity;
       if(opacity)wallDetail.style.opacity=String(opacity);
     }
     for (const el of wallCopies) {
       const opacity = weights[el.dataset.wallCopy] || 0;
-      el.hidden = !opacity;
+      if(el.hidden!==!opacity)el.hidden = !opacity;
       if (opacity) el.style.opacity = String(opacity);
     }
     if (batteryPin) {
-      batteryPin.hidden = !weights.battery;
+      if(batteryPin.hidden!==!weights.battery)batteryPin.hidden = !weights.battery;
       if (weights.battery) {
         batteryPin.style.opacity = String(weights.battery);
         batteryPin.style.left = battery[0]*100+"%";
@@ -155,6 +178,44 @@
     uniform mat3 uBoardView;
     float hash(vec2 p){return fract(sin(dot(p,vec2(41.3,289.1)))*4317.23);}
     void main(){
+      float kind=uType;
+      if(kind<.5){
+        vec2 mountXY=(w.xy-uSocket.xy)/uCadScale;
+        // Once the lamp settles only one photograph needs sampling.
+        vec3 radiance;
+        if(uLit<=0.)radiance=texture2D(sDarkRoom,uv).rgb;
+        else if(uLit>=1.)radiance=texture2D(sLightRoom,uv).rgb;
+        else{
+          vec3 dark=texture2D(sDarkRoom,uv).rgb, light=texture2D(sLightRoom,uv).rgb;
+          radiance=sqrt(mix(dark*dark,light*light,uLit));
+        }
+        // The larger penumbra falls away from the lamp. The narrow band
+        // stays at the joint, even on the side facing the light.
+        vec2 delta=(w.xy-uPlate.xy)/uCadScale;
+        if(uMount>0.&&abs(delta.x)<68.&&abs(delta.y)<92.){
+          vec2 extent=vec2(30.,52.);
+          vec2 edge=abs(delta)-extent;
+          vec2 shadowEdge=abs(delta+mix(vec2(1.8,3.2),vec2(3.9,-2.6),uLit))-extent;
+          float d=length(max(edge,0.))+min(max(edge.x,edge.y),0.)-4.;
+          float penumbra=length(max(shadowEdge,0.))+min(max(shadowEdge.x,shadowEdge.y),0.)-4.;
+          float contact=.32*(1.-smoothstep(-1.,2.4,d))+.27*(1.-smoothstep(-4.,9.,penumbra));
+          radiance*=1.-contact*uMount;
+        }
+        // Restore fine plaster detail lost when the camera moves close.
+        // The roughness stays fixed in wall coordinates as the view moves.
+        if(uFacePixel<.62&&abs(w.z-uSocket.z)<3.*uCadScale){
+          float grain=hash(floor(mountXY*3.2))-.5;
+          radiance+=(1.-smoothstep(.28,.62,uFacePixel))*grain*.019;
+          vec2 edge=abs(mountXY)-vec2(22.5,45.5);
+          float lip=length(max(edge,0.))+min(max(edge.x,edge.y),0.)-3.;
+          radiance*=1.-.20*(1.-smoothstep(-.2,1.65,lip));
+        }
+        if(abs(w.z-uSocket.z)<3.*uCadScale && abs(mountXY.x)<27. && abs(mountXY.y)<50.){
+          vec4 socket=texture2D(sRecess,.5+mountXY/vec2(54.,100.));
+          radiance=mix(radiance,socket.rgb*mix(.72,1.,uLit),socket.a);
+        }
+        gl_FragColor=vec4(radiance,uFade);return;
+      }
       vec3 N=normalize(n), V=normalize(uEye-w), color=uColor;
       vec3 L=normalize(mix(vec3(2.8,4.3,4.6),vec3(-3.8,4.2,4.6),uStudio)), H=normalize(V+L);
       float key=max(0.,dot(N,L)), spec=0., sheen=0.;
@@ -162,24 +223,6 @@
       float lampI=uLit/(.65+lightDist);
       float lampN=max(0.,dot(N,normalize(lampDelta)));
       vec3 ambient=vec3(.47,.465,.455);
-      float kind=uType;
-      if(kind<.5){
-        vec2 mountXY=(w.xy-uSocket.xy)/uCadScale;
-        vec3 dark=texture2D(sDarkRoom,uv).rgb, light=texture2D(sLightRoom,uv).rgb;
-        // Mix luminous energy; a half-lit lamp casts half its final illumination.
-        vec3 radiance=sqrt(mix(dark*dark,light*light,uLit));
-        vec2 extent=vec2(34.,56.)*uCadScale;
-        vec2 edge=abs(w.xy-uPlate.xy+vec2(.012,.025))-extent+vec2(.025);
-        float d=length(max(edge,0.))+min(max(edge.x,edge.y),0.)-.025;
-        float contact=.26*(1.-smoothstep(-.002,.018,d))+.20*(1.-smoothstep(-.018,.073,d));
-        if(abs(w.z-uSocket.z)<3.*uCadScale && abs(mountXY.x)<27. && abs(mountXY.y)<50.){
-          // Sample the recessed hardware on the same physical plaster surface.
-          vec4 socket=texture2D(sRecess,.5+mountXY/vec2(54.,100.));
-          radiance=mix(radiance,socket.rgb*mix(.72,1.,uLit),socket.a);
-        }
-        radiance*=1.-contact*uMount;
-        gl_FragColor=vec4(radiance,uFade);return;
-      }
       // Behind the plaster only the real single-gang opening admits a view
       // of the carrier, cell or shell. It occludes the webGL proxy just as it
       // does in the photographed assembly.
@@ -189,6 +232,11 @@
       }
       vec3 R=reflect(-V,N);
       float lampEdge=exp(-19.*(1.-max(0.,dot(R,normalize(uLamp-w)))))*uLit;
+      if(kind>10.5){
+        vec4 photo=texture2D(sBoard,uv);
+        if(photo.a<.01)discard;
+        gl_FragColor=vec4(photo.rgb,photo.a*uFade);return;
+      }
       if(kind>9.5){
         // Project the finished board photograph from its original inspection
         // camera. Component depth still comes from the populated Altium mesh.
@@ -199,8 +247,8 @@
         gl_FragColor=vec4(pcb,uFade);return;
       }
       if(kind>8.5){
-        float strip=exp(-pow((R.x+.35)*3.8,2.));
-        float rim=pow(1.-abs(dot(N,V)),3.);
+        float strip=exp(-14.44*(R.x+.35)*(R.x+.35));
+        float rim=pow(max(0.,1.-abs(dot(N,V))),3.);
         vec3 metal=color*(.57+.31*key+.23*max(0.,N.y))+
           vec3(.75,.73,.69)*(.23*strip+.14*rim+.22*pow(max(0.,dot(N,H)),34.));
         gl_FragColor=vec4(metal,uFade);return;
@@ -212,9 +260,13 @@
         vec3 env=mix(texture2D(sDarkRoom,q).rgb,texture2D(sLightRoom,q).rgb,uLit);
         float windowLight=smoothstep(-.13,.28,R.y)*(.40+.60*smoothstep(.08,.85,-R.x));
         float strip=exp(-abs(R.x+.66)*12.)+.75*exp(-abs(R.y-.090)*27.);
-        float rim=pow(1.-abs(dot(N,V)),3.);
+        float rim=pow(max(0.,1.-abs(dot(N,V))),3.);
         vec3 titanium=color*(.34+.82*windowLight)+env*.20+vec3(.36,.34,.30)*strip;
-        titanium+=vec3(.25,.225,.195)*rim+vec3(.16,.085,.032)*lampEdge;
+        // Anisotropic highlights wrap around the machined edge. The metal
+        // picks up warm bounce from the cabinet as the opal lamp lights.
+        float brush=hash(floor(modelPoint.yz*vec2(460.,130.)))-.5;
+        titanium+=vec3(.25,.225,.195)*rim+vec3(.20,.11,.045)*lampEdge+brush*.026;
+        titanium+=vec3(.077,.044,.014)*uLit*max(0.,N.x)*(.7-.3*modelPoint.y);
         gl_FragColor=vec4(titanium,uFade);return;
       } else if(kind<5.5){ // Screen light beneath the cover glass.
         vec3 home=texture2D(sHome,uv).rgb;
@@ -229,9 +281,14 @@
         float dist=length(max(inset,0.))+min(max(inset.x,inset.y),0.)-radius;
         float mask=1.-smoothstep(-.003,.003,dist);
         vec3 screen=mix(home,app,mask*smoothstep(0.,.4,uOpen));
-        float glass=.012+.035*pow(1.-abs(dot(N,V)),3.);
-        float softbox=.12+.62*smoothstep(.25,1.2,uv.x+uv.y*.68);
-        screen=mix(screen,vec3(.81,.82,.84)*softbox,glass)+vec3(.1,.064,.033)*lampEdge;
+        // A window reflection travels with the viewing angle, above the
+        // emissive pixels. Roll it off before it competes with the app text.
+        float glass=.029+.18*pow(max(0.,1.-abs(dot(N,V))),5.);
+        float pane=R.x-.46*R.y;
+        float window=smoothstep(-1.12,-.93,pane)*(1.-smoothstep(-.87,-.73,pane));
+        vec3 reflection=vec3(.58,.68,.81)*(.15+window*.92);
+        reflection+=vec3(1.,.60,.27)*uLit*smoothstep(.58,1.1,uv.x)*(1.-.62*uv.y);
+        screen=mix(screen,reflection,glass)+vec3(.1,.064,.033)*lampEdge;
         vec2 bar=abs((uv-vec2(.5,.015))*vec2(.462,1.))-vec2(.087,.002);
         float indicator=1.-smoothstep(-.0004,.0014,length(max(bar,0.))+min(max(bar.x,bar.y),0.)-.0011);
         screen=mix(screen,vec3(.84),indicator*uOpen);
@@ -254,7 +311,13 @@
           float radius=length(local), h=max(.10,uFacePixel*.64);
           float groove=smoothstep(-h,h,radius-uRing.x)-smoothstep(-h,h,radius-uRing.y);
           float lightEdge=.5+.5*dot(local/max(radius,.01),normalize(L.xy));
-          result+=groove*(.40*lightEdge-.31);
+          result+=groove*(.37*lightEdge-.32);
+          // Shallow molded button and matte topcoat, in local millimetres.
+          float inset=1.-smoothstep(uRing.x-h,uRing.x+h,radius);
+          result+=inset*(.018*local.y/uRing.x-.008);
+          float bounce=smoothstep(-50.,35.,local.x-.48*local.y);
+          result+=vec3(.048,.021,.008)*uLit*bounce;
+          result+=(hash(floor(local*5.))-.5)*.013;
         }
       }
       vec2 pixel=gl_FragCoord.xy/uPixels;
@@ -346,14 +409,22 @@
       const n=view.getUint32(cursor,true), nf=view.getUint32(cursor+4,true);cursor+=8;
       const positions=new Int16Array(bytes,cursor,n*3);cursor+=n*6;
       const source=new Uint16Array(bytes,cursor,nf);cursor+=nf*2;
-      const vertices=[],indices=[];
+      // Flat CAD normals need a distinct vertex per face corner. Write the
+      // interleaved buffer directly to avoid tens of thousands of short-lived
+      // point and normal arrays while the opening screen is animating.
+      const vertices=new Float32Array(nf*8),indices=new Uint16Array(nf);
       for(let i=0;i<nf;i+=3){
-        const points=[0,1,2].map(j=>{
-          const k=source[i+j]*3;
-          return [positions[k]/100,positions[k+1]/100,positions[k+2]/100];
-        });
-        const N=normal(cross(sub(points[1],points[0]),sub(points[2],points[0])));
-        for(const p of points){indices.push(vertices.length/8);vertices.push(...vertexAt(p,N));}
+        const a=source[i]*3,b=source[i+1]*3,c=source[i+2]*3;
+        const dx=positions[b]-positions[a],dy=positions[b+1]-positions[a+1],dz=positions[b+2]-positions[a+2];
+        const ex=positions[c]-positions[a],ey=positions[c+1]-positions[a+1],ez=positions[c+2]-positions[a+2];
+        const nx=dy*ez-dz*ey,ny=dz*ex-dx*ez,nz=dx*ey-dy*ex;
+        const length=Math.hypot(nx,ny,nz)||1;
+        for(let j=i;j<i+3;j++){
+          const k=source[j]*3,v=j*8;
+          indices[j]=j;
+          vertices[v]=positions[k]/100;vertices[v+1]=positions[k+1]/100;vertices[v+2]=positions[k+2]/100;
+          vertices[v+3]=nx/length;vertices[v+4]=ny/length;vertices[v+5]=nz/length;
+        }
       }
       decoded.push({vertices,indices,color});
     }
@@ -438,7 +509,10 @@
   }
   function imageAt(url) {
     return new Promise((resolve,reject)=>{
-      const im=new Image(); im.onload=()=>resolve(im);im.onerror=reject;im.src=url;
+      const im=new Image(); im.decoding="async";
+      im.onerror=reject;
+      im.onload=()=>im.decode?im.decode().then(()=>resolve(im),reject):resolve(im);
+      im.src=url;
     });
   }
   function homeArtwork(icon) {
@@ -478,7 +552,22 @@
   }
   // Multisampling resolves thin metal edges and the subpixel CAD button relief.
   const photographs=window.NultraTeardown?.(stage,schedule);
-  const gl=canvas.getContext("webgl",{alpha:true,antialias:true,depth:true,premultipliedAlpha:false,powerPreference:"low-power",preserveDrawingBuffer:false});
+  const model=document.querySelector(".model-wrap");
+  let bounds;
+  // The model and the room move together while pinned. Keep all coordinates
+  // relative to the room and avoid reading layout during animation frames.
+  function measureStage(){
+    const {left,top,width,height}=stage.getBoundingClientRect();
+    const box=model?.getBoundingClientRect();
+    const end=box&&{left:box.left-left,top:box.top-top,width:box.width,height:box.height};
+    photographs?.resize(width,height,end);
+    bounds={width,height,end};
+    return bounds;
+  }
+  function resized(){bounds=null;schedule();}
+  window.addEventListener("resize",resized,{passive:true});
+  document.addEventListener("visibilitychange",schedule);
+  const gl=canvas.getContext("webgl",{alpha:true,antialias:true,depth:true,premultipliedAlpha:true,powerPreference:"low-power",preserveDrawingBuffer:false});
   let posterCanvas, posterContext, posterFormat="", lastCompletePoster=null, lastPosterPhoto=false;
   const posters=new Map(),posterRetries=new Map();
   window.addEventListener("online",()=>{posterRetries.clear();schedule();});
@@ -486,7 +575,7 @@
   function loadFallbackDatums(){
     if(fallbackDatums||datumsPending||Date.now()<datumsRetry)return;
     datumsPending=true;
-    fetch("assets/room/registration.json?v=2").then(r=>{
+    fetch("assets/room/registration.json?v=3").then(r=>{
       if(!r.ok)throw new Error("Room registration unavailable");
       return r.json();
     }).then(data=>{fallbackDatums=data;}).catch(()=>{datumsRetry=Date.now()+15000;})
@@ -507,9 +596,11 @@
     }
     return posters.get(key);
   }
+  let fixedWall=null;
   function poster() {
-    renderer="poster"; stage.dataset.renderer=renderer;
-    const rect=stage.getBoundingClientRect(), w=rect.width,h=rect.height;
+    renderer="poster";
+    if(stage.dataset.renderer!==renderer)stage.dataset.renderer=renderer;
+    const {width:w,height:h,end:target}=bounds||measureStage();
     if(!w||!h)return;
     const m=w<h, format=w<=360&&h<590?"compact":m?"tall":"wide";
     posterPhoneCue(m);
@@ -524,8 +615,17 @@
     loadFallbackDatums();
     let photo=photographs?.frame(progress);
     const t=photo?.t??progress;
-    const roomImage=name=>requestPoster(name+format,"assets/room/"+name+"-"+format+".webp?v=7");
+    const roomImage=name=>requestPoster(name+format,"assets/room/"+name+"-"+format+".webp?v=8");
     const open=roomImage("open");
+    // Only the chart or screw heads move here. Reuse the registered wall
+    // instead of stretching and drawing both wall images on every tick.
+    if(fixedWall&&photo&&t>=.366&&t<=.478&&fixedWall.bounds===bounds&&fixedWall.light===lit()){
+      const battery=photographs.paint(t,photo,fixedWall.datums,fixedWall.light);
+      displayedProgress=t;
+      wallLabels(battery||fixedWall.battery,t);
+      return;
+    }
+    fixedWall=null;
     if(!open){
       if(posterFormat&&posterFormat!==format){
         // Keep a complete previous composition in the backing store. CSS can
@@ -555,7 +655,7 @@
     let battery=fallbackDatums?.[format]?.mounted?.battery || (m?[.35125,.64119]:[.60259,.53668]);
     let datums=null;
     const inspection=()=>requestPoster("inspection","assets/product/frames/066.webp");
-    const target=document.querySelector(".model-wrap")?.getBoundingClientRect();
+
     function clearPoster(){
       posterFormat=format;
       const ratio=Math.min(1.4,window.devicePixelRatio||1,1440/w);
@@ -567,7 +667,7 @@
     function layer(im,alpha,inspectionShot=false){
       if(!im||alpha<=0)return;
       context.globalAlpha=alpha;
-      if(inspectionShot&&target?.width)context.drawImage(im,target.left-rect.left,target.top-rect.top,target.width,target.height);
+      if(inspectionShot&&target?.width)context.drawImage(im,target.left,target.top,target.width,target.height);
       else context.drawImage(im,0,0,w,h);
     }
     const pixels=([x,y])=>[x*w,y*h];
@@ -642,13 +742,13 @@
       context.globalCompositeOperation="source-over";
     }
     context.globalAlpha=1;
-    battery=photographs?.paint(t,photo,datums,target,light)||battery;
+    battery=photographs?.paint(t,photo,datums,light)||battery;
+    if(photo&&t>=.366&&t<=.478)fixedWall={bounds,light,datums,battery};
     lastPosterPhoto=!!photo?.alpha;
     displayedProgress=t;
     wallLabels(battery,t);
-    stage.dataset.posterReady="";
+    if(!stage.hasAttribute("data-poster-ready"))stage.dataset.posterReady="";
   }
-  window.addEventListener("resize",schedule,{passive:true});
   if(!gl||gl.getParameter(gl.MAX_TEXTURE_SIZE)<2048){draw=poster;poster();return;}
   function compile(kind,source){
     const shader=gl.createShader(kind);gl.shaderSource(shader,source);gl.compileShader(shader);
@@ -672,8 +772,8 @@
     function mesh(name,{vertices,indices}) {
       if(vertices.length/8>65535) throw new Error("Room mesh exceeds unsigned short range");
       const verts=library[name]?.verts||gl.createBuffer(),faces=library[name]?.faces||gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER,verts);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(vertices),gl.STATIC_DRAW);
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,faces);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(indices),gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER,verts);gl.bufferData(gl.ARRAY_BUFFER,vertices instanceof Float32Array?vertices:new Float32Array(vertices),gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,faces);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,indices instanceof Uint16Array?indices:new Uint16Array(indices),gl.STATIC_DRAW);
       library[name]={verts,faces,count:indices.length};
     }
     const textures=[];
@@ -716,6 +816,13 @@
     mesh("cellPole",turned([[2.45,49],[2.35,50],[0,50]]));
     const cellAxes=[[1,0,0],[0,0,-1],[0,1,0]];
     const boardParts=[];
+    // Register the inspection still to its original orthographic camera.
+    // It fills the gap if both the populated CAD and a pose are unavailable.
+    mesh("boardPhoto",{
+      vertices:[[0,0],[1,0],[1,1],[0,1]].flatMap(([u,v])=>
+        vertexAt([(u-.5)*98.396,(v-.5)*80.506,0],[0,0,1],[u,v])),
+      indices:[0,1,2,0,2,3]
+    });
     let size, geometryReady=false, observer, activePhoto="", requestedPhoto="", photoAspect=16/9;
     const photoCache=new Map();
     function choosePhoto(format) {
@@ -730,15 +837,22 @@
         measure();schedule();
       }).catch(()=>{if(requestedPhoto===format){draw=poster;poster();}});
     }
+    let lastScene="",lastPaint=0,slowFrames=0,scaleFactor=1,settleTimer=0;
+    function sizeBuffer(factor){
+      const {width,height}=size;
+      size.factor=factor;
+      const dpr=Math.min(Math.max(1.18,window.devicePixelRatio||1),1.65,1672/width,1280/height)*factor;
+      const w=Math.max(1,Math.round(width*dpr)),h=Math.max(1,Math.round(height*dpr));
+      if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;gl.viewport(0,0,w,h);}
+      lastScene="";
+    }
     function measure() {
-      const rect=stage.getBoundingClientRect();
-      if(!rect.width || !rect.height) return;
-      const width=rect.width,height=rect.height, aspect=width/height;
-      const target=stage.closest("section")?.querySelector(".model-wrap") || document.querySelector(".model-wrap");
-      const end=target?.getBoundingClientRect();
+      const {width,height,end}=measureStage();
+      if(!width || !height) return;
+      const aspect=width/height;
       const endWidth=end?.width || Math.min(width*.65,height);
-      const ox=end?.width ? ((end.left-rect.left+end.width/2)/width-.5)*2 : .2;
-      const oy=end?.height ? 1-(end.top-rect.top+end.height/2)*2/height : 0;
+      const ox=end?.width ? ((end.left+end.width/2)/width-.5)*2 : .2;
+      const oy=end?.height ? 1-(end.top+end.height/2)*2/height : 0;
       const format=aspect<1?"tall":"wide";
       const sourceAspect=activePhoto===format?photoAspect:format==="tall"?9/16:16/9;
       const layout=photoLayout(aspect,format==="tall",sourceAspect);
@@ -746,9 +860,28 @@
         mesh("interior",roomSurface(aspect,layout,format==="tall"));
       size={width,height,aspect,ox,oy,endWidth,layout,sourceAspect};
       choosePhoto(format);
-      const dpr=Math.min(Math.max(1.35,window.devicePixelRatio||1),1.55,1536/width,1280/height);
-      const w=Math.max(1,Math.round(width*dpr)),h=Math.max(1,Math.round(height*dpr));
-      if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;gl.viewport(0,0,w,h);}
+      sizeBuffer(scaleFactor);
+    }
+    function adaptResolution(){
+      if(!photographs||reduced.matches)return;
+      const now=performance.now(),dt=now-lastPaint;
+      lastPaint=now;
+      // Only lower the moving WebGL layer after sustained missed frames.
+      // Text, photographs and the resting view stay at their native resolution.
+      slowFrames=dt>26&&dt<180?slowFrames+1:0;
+      if(slowFrames>=5&&scaleFactor===1){
+        scaleFactor=.70;
+        slowFrames=0;
+        sizeBuffer(scaleFactor);
+      }
+      if(scaleFactor<1){
+        clearTimeout(settleTimer);
+        settleTimer=setTimeout(()=>{
+          scaleFactor=1;lastPaint=slowFrames=0;
+          lastScene="";
+          schedule();
+        },180);
+      }
     }
     function paint() {
       if(!size||!geometryReady||!activePhoto)return;
@@ -756,6 +889,15 @@
       const bareWall=canvas.hasAttribute("data-capture-wall");
       const photograph=bareWall?null:photographs?.frame(progress);
       const t=photograph?.t??progress, narrow=1-ramp(aspect,.72,1.34), half=halfOpening;
+      const light=lit(),open=appReveal(),detail=ramp(openingTime(),.385,.48);
+      const photoAlpha=photograph?.alpha||0;
+      // The full-screen room is stationary during taps, the AA readout and
+      // unthreading. Once the studio takes over its backing is just transparent.
+      const roomOnly=photoAlpha===1&&!bareWall;
+      const scene=t<.17 ? [open,detail,light].join("/") :
+        roomOnly&&t>=.352&&t<=.49 ? "mounted/"+light :
+        roomOnly&&t>=.551 ? "studio" : [t,photoAlpha,light].join("/");
+      const sameScene=scene===lastScene;
       const mount=at(mix(.66,.644,narrow),mix(.35,.314,narrow),0,aspect);
       const lampPos=layout.screen(...layout.lamp);
       const lamp=at(lampPos[0],lampPos[1],.72,aspect);
@@ -792,36 +934,133 @@
       const slice=49.198*sizeCAD*height/endWidth;
       const magnetHalf=Math.max(80,71/aspect), mountedHalf=Math.max(73,37/aspect);
       const benchHalf=Math.max(74,(73+11*separate)/aspect);
-      const compactZoom=size.width<=360&&height<590?1+.12*batteryView*(1-studio):1;
+      // Leave space for the discharge chart on phones, including short ones.
+      const portrait=size.width<=650?batteryView*(1-studio):0;
+      const compact=clamp((705-height)/190);
+      const compactZoom=1+(.09+.10*compact)*portrait;
       const holdHalf=sizeCAD*compactZoom*mix(mix(magnetHalf,mountedHalf,batteryView),benchHalf,removeCell);
       const halfH=Math.exp(mix(mix(Math.log(half),Math.log(holdHalf),approach),Math.log(slice),inspect));
-      const compact=size.width<=360&&height<590?batteryView*(1-studio):0;
       const offset=[mix(mix(.29+.13*studio,0,narrow)*approach,ox,inspect),
-        mix((mix(0,-.21,narrow)-.13*compact)*approach,oy,inspect)];
+        mix((mix(0,-.21,narrow)-(.06+.08*compact)*portrait)*approach,oy,inspect)];
       const perspective=(1-.70*approach)*(1-studio);
       const phoneBasis=basis(mix(-25,-44,depart),mix(3,8,depart),mix(-5,-27,depart));
       const currentPhone=add(phone,[-depart*(4.25+1.5*aspect),-.85*depart,.65*depart]);
       const roomAlpha=bareWall?1:1-ramp(t,.522,.551);
       const phoneAlpha=1-ramp(t,.194,.231);
-      const viewMatrix=[right[0],up[0],look[0],right[1],up[1],look[1],right[2],up[2],look[2]];
-      scalar("uOpen",appReveal());scalar("uDetail",ramp(openingTime(),.385,.48));scalar("uLit",lit());
-      scalar("uMount",1-peel);scalar("uCadScale",sizeCAD);
-      scalar("uFacePixel",2*halfH/(canvas.height*sizeCAD));
-      scalar("uStudio",studio);scalar("uPerspective",perspective);
-      mat("uView",viewMatrix);vec2("uPixels",[canvas.width,canvas.height]);
-      vec2("uHalf",[halfH*aspect,halfH]);vec2("uOffset",offset);
-      vec("uFocus",focus);vec("uEye",add(focus,scale(look,9)));vec("uPlate",facePivot);vec("uSocket",socket);vec("uLamp",lamp);
-      gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
-      let fadeFactor=1;
-      const opacity=value=>scalar("uFade",value*fadeFactor);
-      function drawMesh(name,pos,type,color,scaleFactor=1,axes=straight) {
-        if(fadeFactor<=0)return;
-        const item=library[name];if(!item)return;
-        gl.bindBuffer(gl.ARRAY_BUFFER,item.verts);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,item.faces);
-        attrs.forEach((attrib,i)=>gl.vertexAttribPointer(attrib,i===2?2:3,gl.FLOAT,false,32,[0,12,24][i]));
-        mat("uModel",axes.flat());vec("uOrigin",pos);vec("uColor",colors[color]);
-        scalar("uScale",scaleFactor);scalar("uType",type);
-        gl.drawElements(gl.TRIANGLES,item.count,gl.UNSIGNED_SHORT,0);
+      if(!sameScene){
+        if(roomAlpha>.001)adaptResolution();
+        if(size.factor!==scaleFactor)sizeBuffer(scaleFactor);
+        lastScene=scene;
+        gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+        if(scene!=="studio")renderScene();
+      }
+      function renderScene(){
+        const viewMatrix=[right[0],up[0],look[0],right[1],up[1],look[1],right[2],up[2],look[2]];
+        scalar("uOpen",open);scalar("uDetail",detail);scalar("uLit",light);
+        scalar("uMount",bareWall?0:(1-peel)*(1-photoAlpha));scalar("uCadScale",sizeCAD);
+        scalar("uFacePixel",2*halfH/(canvas.height*sizeCAD));
+        scalar("uStudio",studio);scalar("uPerspective",perspective);
+        mat("uView",viewMatrix);vec2("uPixels",[canvas.width,canvas.height]);
+        vec2("uHalf",[halfH*aspect,halfH]);vec2("uOffset",offset);
+        vec("uFocus",focus);vec("uEye",add(focus,scale(look,9)));vec("uPlate",facePivot);vec("uSocket",socket);vec("uLamp",lamp);
+        let fadeFactor=1;
+        const opacity=value=>scalar("uFade",value*fadeFactor);
+        function drawMesh(name,pos,type,color,scaleFactor=1,axes=straight) {
+          if(fadeFactor<=0)return;
+          const item=library[name];if(!item)return;
+          gl.bindBuffer(gl.ARRAY_BUFFER,item.verts);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,item.faces);
+          attrs.forEach((attrib,i)=>gl.vertexAttribPointer(attrib,i===2?2:3,gl.FLOAT,false,32,[0,12,24][i]));
+          mat("uModel",axes.flat());vec("uOrigin",pos);vec("uColor",colors[color]);
+          scalar("uScale",scaleFactor);scalar("uType",type);
+          gl.drawElements(gl.TRIANGLES,item.count,gl.UNSIGNED_SHORT,0);
+        }
+        if(roomAlpha>.001){
+          if(roomAlpha===1)gl.disable(gl.BLEND);
+          opacity(roomAlpha);
+          gl.depthMask(false);
+          drawMesh("interior",[0,0,0],0,"face");
+          gl.depthMask(true);
+          if(roomAlpha===1)gl.enable(gl.BLEND);
+        }
+        if(roomOnly)return;
+        fadeFactor=bareWall?0:1-photoAlpha;
+        opacity(1);
+        if(peel>0){
+          // The AA positive pole points toward BT1 on the PCB's local Y axis.
+          for(const [name,color] of [["cellBody","graphite"],["cellBand","copper"],["cellSeal","slot"],["cellPole","nickel"]])
+            drawMesh(name,cell,name==="cellSeal"?6:9,color,sizeCAD,cellAxes);
+        }
+        if(peel>0){
+          if(!boardParts.length)drawMesh("boardPhoto",boardCenter,11,"face",sizeCAD,inspectionAxes);
+          else for(const name of boardParts)drawMesh(name,board,10,name,sizeCAD);
+        }
+        if(normalLift>0){
+          drawMesh("cad3",shell,6,"shell",sizeCAD);
+          drawMesh("cad2",carrier,6,"carrier",sizeCAD);
+        }
+        if(peel>0){
+          for(const seat of seats)drawMesh("magnet",rel(carrier,seat),9,"nickel",sizeCAD);
+          if(clearScrews<1){
+            for(const side of [-1,1]){
+              const screwPos=rel(mount,[12*clearScrews,side*(41.65+68*clearScrews),20+threadedTravel+22*freeTravel]);
+              // Counterclockwise from the driver side. Tip clears the ear before yaw begins.
+              const turns=threadedTravel/(25.4/32);
+              const screwAxes=basis(-22*freeTravel,0,side*19+turns*360);
+              opacity(1-clearScrews);
+              drawMesh("screw",screwPos,9,"nickel",sizeCAD,screwAxes);
+              drawMesh("recess",screwPos,6,"slot",sizeCAD,screwAxes);
+              if(threadedTravel>0)drawMesh("thread",screwPos,9,"nickel",sizeCAD,screwAxes);
+            }
+          }
+        }
+        const faceOpacity=1-ramp(t,.323,.345);
+        if(faceOpacity>0){
+          opacity(faceOpacity);
+          drawMesh("cad0",faceOrigin,6,"face",sizeCAD,faceBasis);
+          drawMesh("cad1",faceOrigin,6,"ink",sizeCAD,faceBasis);
+          // Resolve the coplanar front cap against the tiny CAD bevel triangles.
+          gl.enable(gl.POLYGON_OFFSET_FILL);gl.polygonOffset(-1,-2);
+          drawMesh("frontFinish",faceOrigin,6.25,"face",sizeCAD,faceBasis);
+          gl.disable(gl.POLYGON_OFFSET_FILL);
+          if(peel>0){
+            const underside=[faceBasis[0],scale(faceBasis[1],-1),scale(faceBasis[2],-1)];
+            const field=ramp(t,.256,.28)*(1-ramp(t,.32,.342));
+            for(const seat of seats){
+              const end=place(faceOrigin,faceBasis,seat,sizeCAD);
+              drawMesh("magnet",end,9,"nickel",sizeCAD,underside);
+              if(!field)continue;
+              const start=rel(carrier,seat);
+              const delta=sub(end,start),axis=normal(delta);
+              const bx=normal(cross([0,1,0],axis)),by=cross(axis,bx);
+              const length=Math.hypot(...delta);
+              opacity(field*.86);
+              for(let d=.10;d<.99;d+=.13){
+                const axes=[scale(bx,1.7),scale(by,1.7),scale(axis,length*.052/sizeCAD)];
+                drawMesh("flux",lerp(start,end,d),6,"field",sizeCAD,axes);
+              }
+              opacity(faceOpacity);
+            }
+          }
+        }
+        fadeFactor=1;opacity(1);
+        if(phoneAlpha>.001){
+          scalar("uFade",phoneAlpha);
+          for(const [part,kind,color] of [["body",3,"metal"],["bezel",7,"bezel"],["screen",5,"bezel"]]){
+            drawMesh(part,currentPhone,kind,color,sizePhone,phoneBasis);
+          }
+          const p=(x,y,z)=>place(currentPhone,phoneBasis,[x,y,z],sizePhone);
+          drawMesh("island",p(0,.782,0),7,"notch",sizePhone,phoneBasis);
+          drawMesh("lens",p(.074,.782,0),7,"lens",sizePhone,phoneBasis);
+          drawMesh("lensDot",p(.071,.786,0),7,"glint",sizePhone,phoneBasis);
+          drawMesh("speaker",p(0,.852,0),7,"notch",sizePhone,phoneBasis);
+          for(const side of [-1,1]){
+            const sideAxes=[scale(phoneBasis[2],-side),phoneBasis[1],scale(phoneBasis[0],side)];
+            const button=(name,y,material)=>drawMesh(name,p(side*(PW/2+.0008),y,-.022),material==="joint"?7:3,material,sizePhone,sideAxes);
+            if(side<0){button("action",.47,"button");button("volume",.28,"button");button("volume",.11,"button");}
+            else button("power",.185,"button");
+            button("seam",.61,"joint");button("seam",-.57,"joint");
+          }
+        }
       }
       function project(world){
         const q=sub(world,focus), f=Math.max(.25,1-dot(q,look)*perspective/9);
@@ -839,92 +1078,17 @@
       const screenPoint=(u,v)=>project(place(currentPhone,phoneBasis,
         [(u-.5)*(PW-.056),(.5-v)*(PH-.056),.0525],sizePhone));
       updatePhoneCue(screenPoint(.5,640.5/1218),screenPoint(228/562,502/1218));
-      const photoAlpha=photograph?.alpha||0;
-      if(roomAlpha>.001){
-        opacity(roomAlpha);
-        gl.depthMask(false);
-        drawMesh("interior",[0,0,0],0,"face");
-        gl.depthMask(true);
-      }
-      fadeFactor=bareWall?0:1-photoAlpha;
-      opacity(1);
-      if(peel>0){
-        // The AA positive pole points toward BT1 on the PCB's local Y axis.
-        for(const [name,color] of [["cellBody","graphite"],["cellBand","copper"],["cellSeal","slot"],["cellPole","nickel"]])
-          drawMesh(name,cell,name==="cellSeal"?6:9,color,sizeCAD,cellAxes);
-      }
-      if(peel>0)for(const name of boardParts)drawMesh(name,board,10,name,sizeCAD);
-      drawMesh("cad3",shell,6,"shell",sizeCAD);
-      drawMesh("cad2",carrier,6,"carrier",sizeCAD);
-      if(peel>0){
-        for(const seat of seats)drawMesh("magnet",rel(carrier,seat),9,"nickel",sizeCAD);
-        if(clearScrews<1){
-          for(const side of [-1,1]){
-            const screwPos=rel(mount,[12*clearScrews,side*(41.65+68*clearScrews),20+threadedTravel+22*freeTravel]);
-            // Counterclockwise from the driver side. Tip clears the ear before yaw begins.
-            const turns=threadedTravel/(25.4/32);
-            const screwAxes=basis(-22*freeTravel,0,side*19+turns*360);
-            opacity(1-clearScrews);
-            drawMesh("screw",screwPos,9,"nickel",sizeCAD,screwAxes);
-            drawMesh("recess",screwPos,6,"slot",sizeCAD,screwAxes);
-            if(threadedTravel>0)drawMesh("thread",screwPos,9,"nickel",sizeCAD,screwAxes);
-          }
-        }
-      }
-      const faceOpacity=1-ramp(t,.323,.345);
-      if(faceOpacity>0){
-        opacity(faceOpacity);
-        drawMesh("cad0",faceOrigin,6,"face",sizeCAD,faceBasis);
-        drawMesh("cad1",faceOrigin,6,"ink",sizeCAD,faceBasis);
-        drawMesh("frontFinish",faceOrigin,6.25,"face",sizeCAD,faceBasis);
-        if(peel>0){
-          const underside=[faceBasis[0],scale(faceBasis[1],-1),scale(faceBasis[2],-1)];
-          const field=ramp(t,.256,.28)*(1-ramp(t,.32,.342));
-          for(const seat of seats){
-            const end=place(faceOrigin,faceBasis,seat,sizeCAD);
-            drawMesh("magnet",end,9,"nickel",sizeCAD,underside);
-            if(!field)continue;
-            const start=rel(carrier,seat);
-            const delta=sub(end,start),axis=normal(delta);
-            const bx=normal(cross([0,1,0],axis)),by=cross(axis,bx);
-            const length=Math.hypot(...delta);
-            opacity(field*.86);
-            for(let d=.10;d<.99;d+=.13){
-              const axes=[scale(bx,1.7),scale(by,1.7),scale(axis,length*.052/sizeCAD)];
-              drawMesh("flux",lerp(start,end,d),6,"field",sizeCAD,axes);
-            }
-            opacity(faceOpacity);
-          }
-        }
-      }
-      fadeFactor=1;opacity(1);
-      if(phoneAlpha>.001){
-        scalar("uFade",phoneAlpha);
-        for(const [part,kind,color] of [["body",3,"metal"],["bezel",7,"bezel"],["screen",5,"bezel"]]){
-          drawMesh(part,currentPhone,kind,color,sizePhone,phoneBasis);
-        }
-        const p=(x,y,z)=>place(currentPhone,phoneBasis,[x,y,z],sizePhone);
-        drawMesh("island",p(0,.782,0),7,"notch",sizePhone,phoneBasis);
-        drawMesh("lens",p(.074,.782,0),7,"lens",sizePhone,phoneBasis);
-        drawMesh("lensDot",p(.071,.786,0),7,"glint",sizePhone,phoneBasis);
-        drawMesh("speaker",p(0,.852,0),7,"notch",sizePhone,phoneBasis);
-        for(const side of [-1,1]){
-          const sideAxes=[scale(phoneBasis[2],-side),phoneBasis[1],scale(phoneBasis[0],side)];
-          const button=(name,y,material)=>drawMesh(name,p(side*(PW/2+.0008),y,-.022),material==="joint"?7:3,material,sizePhone,sideAxes);
-          if(side<0){button("action",.47,"button");button("volume",.28,"button");button("volume",.11,"button");}
-          else button("power",.185,"button");
-          button("seam",.61,"joint");button("seam",-.57,"joint");
-        }
-      }
-      const [x0,y0,x1,y1]=layout.lampBounds;
-      const lampCorners=[[x0,y0],[x1,y0],[x0,y1],[x1,y1]].map(([x,y])=>at(...layout.screen(x,y),.63,aspect));
-      hitAreas=[region([[-PW/2,-PH/2,0],[-PW/2,PH/2,0],[PW/2,-PH/2,0],[PW/2,PH/2,0]].map(p=>place(currentPhone,phoneBasis,p,sizePhone))),
-        region(lampCorners),
-        region([[-35,-57,20],[35,57,20]].map(p=>add(body,scale(p,sizeCAD))))];
+      if(!sameScene&&t<=.21){
+        const [x0,y0,x1,y1]=layout.lampBounds;
+        const lampCorners=[[x0,y0],[x1,y0],[x0,y1],[x1,y1]].map(([x,y])=>at(...layout.screen(x,y),.63,aspect));
+        hitAreas=[region([[-PW/2,-PH/2,0],[-PW/2,PH/2,0],[PW/2,-PH/2,0],[PW/2,PH/2,0]].map(p=>place(currentPhone,phoneBasis,p,sizePhone))),
+          region(lampCorners),
+          region([[-35,-57,20],[35,57,20]].map(p=>add(body,scale(p,sizeCAD))))];
+      }else if(t>.21)hitAreas=[];
       markSwitch(...project(rel(body,[0,0,24])));
       mountPoints=[[0,0,20],[0,41.65,20],[25.5,0,20]].map(p=>project(rel(mount,p)));
       batteryPoint=project(rel(cell,[0,24,6.8]));
-      const photoPin=photographs?.paint(t,photograph,mountPoints,document.querySelector(".model-wrap")?.getBoundingClientRect(),lit());
+      const photoPin=photographs?.paint(t,photograph,mountPoints,light);
       displayedProgress=t;
       wallLabels(photoPin||batteryPoint,t);
 
@@ -936,30 +1100,39 @@
     window.addEventListener("resize",run,{passive:true});
     if("ResizeObserver" in window){
       observer=new ResizeObserver(run);observer.observe(stage);
-      const target=document.querySelector(".model-wrap");if(target)observer.observe(target);
+      if(model)observer.observe(model);
     }
     const imagePath=file=>new URL("assets/phone/"+file,document.baseURI).href;
     measure();
     const resources=[...["app-icon.webp","dashboard.webp","switch-off.webp","switch-controls.webp"].map(file=>imageAt(imagePath(file))),
       fetch(new URL("assets/room/switch.bin",document.baseURI)).then(r=>{if(!r.ok)throw new Error("Enclosure unavailable");return r.arrayBuffer();}),
-      fetch("assets/room/board.bin").then(r=>{if(!r.ok)throw new Error("Board unavailable");return r.arrayBuffer();}),imageAt("assets/product/frames/066.webp"),imageAt("assets/room/recess.webp")];
-    Promise.all(resources).then(([icon,dash,patch,detail,cad,board,boardPhoto,recess])=>{
+      imageAt("assets/product/frames/066.webp"),imageAt("assets/room/recess.webp")];
+    Promise.all(resources).then(([icon,dash,patch,detail,cad,boardPhoto,recess])=>{
       const off=document.createElement("canvas");off.width=dash.width;off.height=dash.height;
       const ctx=off.getContext("2d");ctx.drawImage(dash,0,0);ctx.drawImage(patch,20,430,257,128);
       [homeArtwork(icon),off,dash,detail].forEach((im,i)=>tex(i,im,["sHome","sOff","sOn","sDetail"][i]));
       tex(6,boardPhoto,"sBoard");tex(7,recess,"sRecess");
       const parts=decodeCAD(cad);
       parts.forEach((m,i)=>mesh("cad"+i,m));
-      decodeCAD(board,true).forEach((data,i)=>{
-        const name="board"+i;
-        mesh(name,data);colors[name]=data.color;boardParts.push(name);
-      });
       const finish=finishFace(parts[0]);
       mesh("frontFinish",finish);vec2("uRing",finish.ring);
       geometryReady=true;draw=paint;run();
+      // The board mesh is a backup for missed teardown photographs. Neither
+      // its download nor its preparation should block the first room view.
+      fetch("assets/room/board.bin",{priority:"low"}).then(r=>{
+        if(!r.ok)throw new Error("Board unavailable");
+        return r.arrayBuffer();
+      }).then(board=>{
+        if(draw!==paint)return;
+        decodeCAD(board,true).forEach((data,i)=>{
+          const name="board"+i;
+          mesh(name,data);colors[name]=data.color;boardParts.push(name);
+        });
+        if(progress>.25){lastScene="";schedule();}
+      }).catch(()=>{/* The photographic sequence can still run independently. */});
     }).catch(()=>{draw=poster;poster();});
   }
-  function init(){try{start();}catch(error){draw=poster;poster();}}
+  function init(){try{start();}catch(error){console.warn(error);draw=poster;poster();}}
   canvas.addEventListener("webglcontextlost",e=>{e.preventDefault();draw=poster;poster();});
   canvas.addEventListener("webglcontextrestored",init);
   init();
